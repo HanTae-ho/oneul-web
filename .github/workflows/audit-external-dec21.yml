@@ -1,0 +1,74 @@
+name: Read-only V9.2.6 external resource audit
+on:
+  push:
+    branches: ['audit/v926-external-20261221']
+    paths: ['.github/workflows/audit-external-dec21.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check public resources without creating records
+        run: |
+          python3 - <<'PY'
+          import re,json,urllib.request,urllib.error,urllib.parse,concurrent.futures
+          from pathlib import Path
+          from collections import defaultdict
+          html=Path('index.html').read_text(encoding='utf-8')
+          UA='oneul-web-resource-audit/1.0 (public connectivity check)'
+          def probe(url, audio=False, json_body=False):
+              try:
+                  h={'User-Agent':UA}
+                  if audio: h['Range']='bytes=0-4095'
+                  with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=13) as r:
+                      kind=r.headers.get('Content-Type','').split(';')[0].lower()
+                      data=r.read(12_000_000 if json_body else 4096)
+                      if json_body:
+                          try: obj=json.loads(data)
+                          except Exception: return ('HTTP '+str(r.status)+' invalid JSON',None)
+                          return ('HTTP '+str(r.status),obj)
+                      if audio:
+                          sig=data.startswith((b'ID3',b'OggS',b'fLaC',b'RIFF')) or (len(data)>1 and data[0]==255 and data[1]&224==224)
+                          good=bool(data) and (kind.startswith('audio/') or sig)
+                          return ('HTTP '+str(r.status)+' '+kind+(' audio-ok' if good else ' audio-unverified'),good)
+                      return ('HTTP '+str(r.status)+' '+kind,bool(data))
+              except urllib.error.HTTPError as e: return ('HTTP '+str(e.code),False)
+              except Exception as e: return (type(e).__name__+' '+type(getattr(e,'reason',None)).__name__,False)
+          root='https://hantae-ho.github.io/oneul-web/'
+          sites={'app':root,'install':root+'install.html','privacy':root+'privacy.html','account deletion':root+'account-deletion.html','latest release metadata':root+'latest-release.json','AA': 'https://www.aakorea.org','AA meeting':'http://aakorea.org/meetingAA.html','Al-Anon':'https://alanonkorea.or.kr','GA':'https://www.dandobak.or.kr','GA alternate':'http://www.dandobak.co.kr/','NA':'https://nakr.org/','SMART':'https://smartkr.org/','mental health portal':'https://www.mentalhealth.go.kr/portal/health/fac/PotalHealthFacListTab2.do','drugfree app URL':'https://www.drugfree.or.kr/','drugfree portal':'https://www.drugfree.or.kr/portal/kor/main.do','smartphone center':'https://www.iapc.or.kr/'}
+          data=json.loads(Path('music-audio-data.js').read_text(encoding='utf-8').split('=',1)[1].strip().rstrip(';'))
+          tasks=[(k,u,False) for k,u in sites.items()]
+          tasks += [('track '+k+' candidate '+str(i+1),c['u'],True) for k,v in data.items() for i,c in enumerate(v['candidates'])]
+          groups=defaultdict(list)
+          def work(item):
+              k,u,a=item
+              status,ok=probe(u,a)
+              return k,status,ok,a
+          with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+              for k,status,ok,a in pool.map(work,tasks):
+                  print('PROBE',k,status,flush=True)
+                  if a: groups[k.split(' candidate ')[0]].append(ok is True)
+          print('AUDIO_SUMMARY',len(groups),'tracks,',sum(any(v) for v in groups.values()),'with usable candidate,',sum(len(v) for v in groups.values()),'candidates,',sum(sum(v) for v in groups.values()),'verified audio responses')
+          print('AUDIO_NO_USABLE',','.join(k for k,v in groups.items() if not any(v)) or 'none')
+          m=re.search(r"const SHEET_URL\s*=\s*['\"]([^'\"]+)['\"]",html)
+          if m:
+              status,res=probe(m.group(1),json_body=True)
+              print('RESOURCE',status)
+              if isinstance(res,dict):
+                  print('RESOURCE_ARRAY_COUNTS',json.dumps({k:len(res[k]) if isinstance(res.get(k),list) else None for k in ['lines','groups','family','centers','hosp','music']}))
+                  conf=res.get('config') or {}
+                  if not isinstance(conf,dict): conf={}
+                  ai=conf.get('aiUrl')
+                  social=conf.get('socialUrl') or conf.get('SOCIAL_URL') or conf.get('social_url')
+                  feedback=conf.get('feedbackUrl') or conf.get('FEEDBACK_URL') or conf.get('feedback_url')
+                  print('CONFIG_PRESENT',json.dumps({'AI':bool(ai),'social':bool(social),'feedback':bool(feedback)}))
+                  if isinstance(social,str) and social.startswith('https://script.google.com/macros/s/'):
+                      st,body=probe(social+('&&' if '?' in social else '?')+'action=health',json_body=True)
+                      print('SOCIAL_HEALTH',st,'ok='+str(isinstance(body,dict) and body.get('ok') is True))
+              else:
+                  print('CONFIG_PRESENT not verified (resource response unavailable)')
+          print('NOTE no live POST, AI generation, personal record, phone call, or community mutation performed')
+          PY
